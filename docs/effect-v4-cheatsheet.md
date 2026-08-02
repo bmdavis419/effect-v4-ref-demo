@@ -363,7 +363,7 @@ const ask = Command.make(
   {
     model: Flag.string("model").pipe(
       Flag.withAlias("m"),
-      Flag.withDefault("openai/gpt-5.6-luna"),
+      Flag.withDefault("deepseek/deepseek-v4-flash-0731"),
       Flag.withDescription("OpenRouter model id")
     ),
     apiKey: Flag.redacted("api-key").pipe(

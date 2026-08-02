@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { ConfigProvider, Effect, Fiber, Layer, Result } from "effect";
+import { ConfigProvider, Effect, Fiber, Layer, Result, Stream } from "effect";
 import { TestClock } from "effect/testing";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import { OpenRouterLive } from "../src/openrouter-live.js";
@@ -34,6 +34,68 @@ const withConfig = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
       ),
     ),
   );
+
+it.effect("decodes keep-alives and token data from the live SSE path", () =>
+  Effect.gen(function* () {
+    const body = `: keep-alive
+
+data: {"choices":[{"delta":{"reasoning":"thinking"}}]}
+
+data: {"choices":[{"delta":{"content":"answer"}}]}
+
+data: [DONE]
+
+`;
+    const stub = makeClient(
+      () =>
+        new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+    );
+    const tokens = withConfig(
+      Effect.gen(function* () {
+        const openRouter = yield* OpenRouter;
+        return yield* openRouter
+          .tokens({ model: "test/model", prompt: "hello" })
+          .pipe(Stream.runCollect);
+      }),
+    ).pipe(Effect.provide(liveLayer(stub.client)));
+
+    expect(yield* tokens).toEqual([
+      { kind: "reasoning", text: "thinking" },
+      { kind: "content", text: "answer" },
+    ]);
+  }),
+);
+
+it.effect("fails on an OpenRouter error embedded in a 200 SSE response", () =>
+  Effect.gen(function* () {
+    const body = `data: {"error":{"message":"provider failed","code":503}}
+
+`;
+    const stub = makeClient(
+      () =>
+        new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+    );
+    const result = yield* withConfig(
+      Effect.gen(function* () {
+        const openRouter = yield* OpenRouter;
+        return yield* openRouter
+          .tokens({ model: "test/model", prompt: "hello" })
+          .pipe(Stream.runCollect);
+      }),
+    ).pipe(Effect.result, Effect.provide(liveLayer(stub.client)));
+
+    expect(Result.isFailure(result)).toBe(true);
+    if (Result.isFailure(result)) {
+      expect(result.failure._tag).toBe("OpenRouterError");
+    }
+  }),
+);
 
 it.effect("retries transient 429 responses with the test clock", () =>
   Effect.gen(function* () {

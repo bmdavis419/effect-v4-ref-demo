@@ -22,6 +22,11 @@ import {
 } from "./openrouter.js";
 
 interface CompletionChunk {
+  readonly error?: {
+    readonly message?: string;
+    readonly code?: number | string;
+    readonly metadata?: unknown;
+  };
   readonly choices?: ReadonlyArray<{
     readonly delta?: { readonly content?: string; readonly reasoning?: string };
   }>;
@@ -40,7 +45,9 @@ const retrySchedule = Schedule.exponential("250 millis").pipe(
 const make = Effect.gen(function* () {
   const client = (yield* HttpClient.HttpClient).pipe(
     HttpClient.retryTransient({
-      retryOn: "errors-and-responses",
+      // Completion POSTs can be processed and billed after an ambiguous
+      // transport failure, so only retry explicit transient HTTP responses.
+      retryOn: "response-only",
       times: 3,
       schedule: retrySchedule,
     }),
@@ -79,21 +86,34 @@ const make = Effect.gen(function* () {
       );
     });
 
-  const chunkToken = (data: string): Token => {
-    const chunk: CompletionChunk = JSON.parse(data);
-    const delta = chunk.choices?.[0]?.delta;
-    const content = delta?.content ?? "";
-    return content.length > 0
-      ? { kind: "content", text: content }
-      : { kind: "reasoning", text: delta?.reasoning ?? "" };
-  };
+  const chunkToken = (data: string) =>
+    Effect.try({
+      try: () => {
+        const chunk: CompletionChunk = JSON.parse(data);
+        if (chunk.error !== undefined) {
+          throw new OpenRouterError({ cause: chunk.error });
+        }
+        const delta = chunk.choices?.[0]?.delta;
+        const content = delta?.content ?? "";
+        return content.length > 0
+          ? ({ kind: "content", text: content } satisfies Token)
+          : ({
+              kind: "reasoning",
+              text: delta?.reasoning ?? "",
+            } satisfies Token);
+      },
+      catch: (cause) =>
+        cause instanceof OpenRouterError
+          ? cause
+          : new OpenRouterError({ cause }),
+    });
 
   const tokens = (options: ChatOptions) =>
     HttpClientResponse.stream(execute(options, true)).pipe(
       Stream.decodeText,
       Stream.pipeThroughChannel(Sse.decode()),
       Stream.takeWhile((event) => event.data !== "[DONE]"),
-      Stream.map((event) => chunkToken(event.data)),
+      Stream.mapEffect((event) => chunkToken(event.data)),
       Stream.filter((token) => token.text.length > 0),
       Stream.mapError((error) =>
         error._tag === "MissingApiKey" || error._tag === "OpenRouterError"
